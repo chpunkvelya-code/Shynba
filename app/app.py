@@ -1,19 +1,21 @@
 
+import os
+import re
+import sys
+import time
+import socket
+import ipaddress
+
 import streamlit as st
 import pandas as pd
 import joblib
-import re
 import requests
-import socket
-import ipaddress
-import sys
 
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, urljoin
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
-from youtube_transcript_api import YouTubeTranscriptApi
 
 
 # =========================================================
@@ -27,10 +29,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.evidence_search import search_evidence
 
-
 MODELS_DIR = PROJECT_ROOT / "models"
 
-# Check these filenames against your models folder.
 MODEL_PATHS = {
     "Logistic Regression": MODELS_DIR / "logistic_regression.pkl",
     "Naive Bayes": MODELS_DIR / "naive_bayes.pkl",
@@ -38,6 +38,8 @@ MODEL_PATHS = {
 }
 
 VECTORIZER_PATH = MODELS_DIR / "tfidf_vectorizer.pkl"
+
+YOUTUBE_API_BASE = "https://www.youtubetranscript.dev/api/v2"
 
 
 # =========================================================
@@ -113,6 +115,8 @@ DEFAULT_STATE = {
     "analysis_text": "",
     "extracted_article": "",
     "extracted_video_transcript": "",
+    "last_video_url": "",
+    "youtube_job_id": "",
 }
 
 for key, value in DEFAULT_STATE.items():
@@ -133,32 +137,24 @@ def load_models():
     for name, path in MODEL_PATHS.items():
 
         if not path.exists():
-            errors.append(
-                f"{name}: missing file {path.name}"
-            )
+            errors.append(f"{name}: missing file {path.name}")
             continue
 
         try:
             loaded_models[name] = joblib.load(path)
 
         except Exception as error:
-            errors.append(
-                f"{name}: {error}"
-            )
+            errors.append(f"{name}: {error}")
 
     loaded_vectorizer = None
 
     if VECTORIZER_PATH.exists():
 
         try:
-            loaded_vectorizer = joblib.load(
-                VECTORIZER_PATH
-            )
+            loaded_vectorizer = joblib.load(VECTORIZER_PATH)
 
         except Exception as error:
-            errors.append(
-                f"Vectorizer: {error}"
-            )
+            errors.append(f"Vectorizer: {error}")
 
     else:
         errors.append(
@@ -224,7 +220,10 @@ def validate_public_url(url):
 
         hostname = parsed.hostname.lower()
 
-        if hostname == "localhost":
+        if hostname in ("localhost",):
+            return False
+
+        if hostname.endswith((".local", ".internal")):
             return False
 
         addresses = socket.getaddrinfo(
@@ -232,6 +231,9 @@ def validate_public_url(url):
             None,
             proto=socket.IPPROTO_TCP
         )
+
+        if not addresses:
+            return False
 
         for address in addresses:
 
@@ -284,7 +286,10 @@ def extract_article_text(url):
             allow_redirects=False
         )
 
-        if response.is_redirect or response.is_permanent_redirect:
+        if (
+            response.is_redirect
+            or response.is_permanent_redirect
+        ):
 
             location = response.headers.get("Location")
 
@@ -377,6 +382,7 @@ def extract_article_text(url):
             )
 
             if not article_text.strip():
+
                 article_text = soup.get_text(
                     " ",
                     strip=True
@@ -385,12 +391,14 @@ def extract_article_text(url):
         else:
 
             raise ValueError(
-                "This link does not appear to contain an HTML article or PDF."
+                "This link does not appear to contain "
+                "an HTML article or PDF."
             )
 
         article_text = article_text.strip()
 
         if len(article_text) < 200:
+
             raise ValueError(
                 "Not enough readable text could be extracted."
             )
@@ -411,9 +419,10 @@ def get_youtube_video_id(url):
     hostname = (parsed.hostname or "").lower()
 
     if hostname == "youtu.be":
-        return parsed.path.strip("/")
 
-    if hostname in (
+        video_id = parsed.path.strip("/").split("/")[0]
+
+    elif hostname in (
         "youtube.com",
         "www.youtube.com",
         "m.youtube.com"
@@ -421,22 +430,130 @@ def get_youtube_video_id(url):
 
         if parsed.path == "/watch":
 
-            return parse_qs(
+            video_id = parse_qs(
                 parsed.query
             ).get("v", [None])[0]
 
-        if parsed.path.startswith((
+        elif parsed.path.startswith((
             "/embed/",
             "/shorts/"
         )):
 
-            return parsed.path.split("/")[2]
+            parts = parsed.path.split("/")
+            video_id = parts[2] if len(parts) > 2 else None
 
-    return None
+        else:
+            video_id = None
+
+    else:
+        video_id = None
+
+    if not video_id:
+        return None
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return None
+
+    return video_id
 
 
 # =========================================================
-# 10. AUTOMATIC YOUTUBE TRANSCRIPT
+# 10. YOUTUBE API CONFIGURATION
+# =========================================================
+
+def get_youtube_api_key():
+
+    api_key = None
+
+    try:
+        api_key = st.secrets.get(
+            "YOUTUBE_TRANSCRIPT_API_KEY"
+        )
+    except Exception:
+        pass
+
+    if not api_key:
+        api_key = os.getenv(
+            "YOUTUBE_TRANSCRIPT_API_KEY"
+        )
+
+    if not api_key:
+        raise ValueError(
+            "YouTube Transcript API key is missing. "
+            "Configure YOUTUBE_TRANSCRIPT_API_KEY "
+            "in Streamlit Secrets or your local environment."
+        )
+
+    return api_key
+
+
+def get_youtube_api_headers():
+
+    api_key = get_youtube_api_key()
+
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+
+
+# =========================================================
+# 11. YOUTUBE API ERROR HANDLING
+# =========================================================
+
+def parse_api_response(response):
+
+    try:
+        data = response.json()
+
+    except ValueError:
+        raise ValueError(
+            "The transcript provider returned an invalid response."
+        )
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            "The transcript provider returned an unexpected response."
+        )
+
+    if response.status_code >= 400:
+
+        if response.status_code == 401:
+            raise ValueError(
+                "Invalid YouTube Transcript API key."
+            )
+
+        if response.status_code == 402:
+            raise ValueError(
+                "Transcript API credits are insufficient."
+            )
+
+        if response.status_code == 404:
+            raise ValueError(
+                "No transcript was found for this video."
+            )
+
+        if response.status_code == 429:
+            raise ValueError(
+                "Transcript API rate limit reached. "
+                "Please try again later."
+            )
+
+        message = data.get(
+            "message",
+            data.get("error", "Unknown API error")
+        )
+
+        raise ValueError(
+            f"Transcript API error "
+            f"({response.status_code}): {message}"
+        )
+
+    return data
+
+
+# =========================================================
+# 12. EXTRACT YOUTUBE TRANSCRIPT
 # =========================================================
 
 def extract_youtube_transcript(url):
@@ -445,68 +562,166 @@ def extract_youtube_transcript(url):
 
     if not video_id:
         raise ValueError(
-            "Invalid YouTube URL."
+            "Invalid YouTube URL. Please enter a valid video link."
         )
 
-    api = YouTubeTranscriptApi()
-
-    transcript_list = api.list(video_id)
-
-    transcript = None
+    headers = get_youtube_api_headers()
 
     try:
 
-        transcript = transcript_list.find_transcript(
-            ["en"]
+        response = requests.post(
+            f"{YOUTUBE_API_BASE}/transcribe",
+            headers=headers,
+            json={
+                "video": video_id,
+                "mode": "auto",
+                "language": "en"
+            },
+            timeout=60
         )
 
-    except Exception:
+    except requests.RequestException as error:
 
-        try:
-
-            transcript = transcript_list.find_transcript(
-                ["ru"]
-            ).translate("en")
-
-        except Exception:
-
-            raise ValueError(
-                "No suitable English or Russian transcript was found."
-            )
-
-    transcript_data = transcript.fetch()
-
-    text_parts = []
-
-    for item in transcript_data:
-
-        if isinstance(item, dict):
-            text_parts.append(
-                item.get("text", "")
-            )
-
-        else:
-            text_parts.append(
-                getattr(item, "text", "")
-            )
-
-    result = " ".join(text_parts)
-
-    if len(result.strip()) < 100:
         raise ValueError(
-            "The transcript is too short."
+            f"Could not connect to transcript provider: {error}"
         )
 
-    return result[:20000]
+    data = parse_api_response(response)
+
+    if data.get("status") == "processing":
+
+        job_id = data.get("job_id")
+
+        if not job_id:
+            raise ValueError(
+                "Transcript processing started, "
+                "but no job ID was returned."
+            )
+
+        # Keep the job ID so the user can check it later.
+        st.session_state.youtube_job_id = job_id
+
+        raise ValueError(
+            "The video is still being transcribed. "
+            "Your transcription job has been saved. "
+            "Use the Check transcription button to check its status."
+        )
+
+    if data.get("status") == "failed":
+
+        raise ValueError(
+            data.get("error", "Video transcription failed.")
+        )
+
+    return extract_transcript_from_response(data)
 
 
 # =========================================================
-# 11. SUBTITLE FILE PROCESSING
+# 13. CHECK YOUTUBE TRANSCRIPTION JOB
+# =========================================================
+
+def check_youtube_transcription(job_id):
+
+    headers = get_youtube_api_headers()
+
+    try:
+
+        response = requests.get(
+            f"{YOUTUBE_API_BASE}/jobs/{job_id}",
+            headers=headers,
+            timeout=30
+        )
+
+    except requests.RequestException as error:
+
+        raise ValueError(
+            f"Could not check transcription status: {error}"
+        )
+
+    data = parse_api_response(response)
+
+    status = data.get("status")
+
+    if status == "processing":
+
+        return {
+            "status": "processing",
+            "text": None
+        }
+
+    if status == "failed":
+
+        st.session_state.youtube_job_id = ""
+
+        raise ValueError(
+            data.get("error", "Video transcription failed.")
+        )
+
+    if status == "requires_asr_confirmation":
+
+        raise ValueError(
+            "The provider requires confirmation before "
+            "starting speech-to-text transcription."
+        )
+
+    if status == "completed":
+
+        transcript = extract_transcript_from_response(data)
+
+        st.session_state.youtube_job_id = ""
+        st.session_state.extracted_video_transcript = transcript
+
+        return {
+            "status": "completed",
+            "text": transcript
+        }
+
+    raise ValueError(
+        f"Unexpected transcription status: {status}"
+    )
+
+
+# =========================================================
+# 14. EXTRACT TRANSCRIPT TEXT
+# =========================================================
+
+def extract_transcript_from_response(data):
+
+    transcript_info = (
+        data.get("data", {}).get("transcript", {})
+    )
+
+    if not isinstance(transcript_info, dict):
+        raise ValueError(
+            "The provider returned an unexpected transcript format."
+        )
+
+    result = transcript_info.get("text", "")
+
+    if not isinstance(result, str) or len(result.strip()) < 100:
+
+        raise ValueError(
+            "The retrieved transcript is missing or too short."
+        )
+
+    language = transcript_info.get("language", "")
+
+    if language and not language.lower().startswith("en"):
+
+        raise ValueError(
+            f"The provider returned a {language} transcript. "
+            "Shynba currently requires English text for analysis."
+        )
+
+    return result.strip()[:20000]
+
+
+# =========================================================
+# 15. SUBTITLE FILE PROCESSING
 # =========================================================
 
 def clean_subtitle_text(text):
 
-    # Remove WebVTT header.
     text = re.sub(
         r"^WEBVTT.*",
         "",
@@ -514,7 +729,6 @@ def clean_subtitle_text(text):
         flags=re.IGNORECASE | re.MULTILINE
     )
 
-    # Remove subtitle numbering.
     text = re.sub(
         r"^\s*\d+\s*$",
         "",
@@ -522,7 +736,6 @@ def clean_subtitle_text(text):
         flags=re.MULTILINE
     )
 
-    # Remove timestamps.
     text = re.sub(
         r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*"
         r"\d{2}:\d{2}:\d{2}[,.]\d{3}.*",
@@ -530,14 +743,12 @@ def clean_subtitle_text(text):
         text
     )
 
-    # Remove subtitle formatting tags.
     text = re.sub(
         r"<[^>]+>",
         "",
         text
     )
 
-    # Remove VTT cue settings.
     text = re.sub(
         r"^\s*[A-Za-z]+:[^\n]*$",
         "",
@@ -555,7 +766,7 @@ def clean_subtitle_text(text):
 
 
 # =========================================================
-# 12. CLASSIFICATION
+# 16. CLASSIFICATION
 # =========================================================
 
 def classify_article(article):
@@ -595,7 +806,7 @@ def classify_article(article):
 
 
 # =========================================================
-# 13. LANGUAGE SIGNALS
+# 17. LANGUAGE SIGNALS
 # =========================================================
 
 def analyze_language_signals(text):
@@ -664,7 +875,7 @@ def analyze_language_signals(text):
 
 
 # =========================================================
-# 14. MODEL PERFORMANCE
+# 18. MODEL PERFORMANCE
 # =========================================================
 
 def show_model_performance():
@@ -697,7 +908,7 @@ def show_model_performance():
 
 
 # =========================================================
-# 15. SIDEBAR
+# 19. SIDEBAR
 # =========================================================
 
 with st.sidebar:
@@ -726,7 +937,7 @@ with st.sidebar:
 
 
 # =========================================================
-# 16. HOME PAGE
+# 20. HOME PAGE
 # =========================================================
 
 if page == "Home":
@@ -760,19 +971,25 @@ if page == "Home":
     col1, col2, col3 = st.columns(3)
 
     with col1:
+
         st.markdown("### 🤖 AI analysis")
+
         st.write(
             "Compare predictions from three machine learning models."
         )
 
     with col2:
+
         st.markdown("### 🔎 Evidence search")
+
         st.write(
             "Find external sources related to a claim."
         )
 
     with col3:
+
         st.markdown("### 📄 Multiple formats")
+
         st.write(
             "Analyze text, website articles, PDFs and YouTube transcripts."
         )
@@ -786,7 +1003,7 @@ if page == "Home":
 
 
 # =========================================================
-# 17. NEWS ANALYSIS
+# 21. NEWS ANALYSIS
 # =========================================================
 
 elif page == "News Analysis":
@@ -832,6 +1049,13 @@ elif page == "News Analysis":
             "Enter the article or PDF URL",
             placeholder="https://example.com/article"
         )
+
+        if article_url.strip() != st.session_state.get(
+            "last_article_url", ""
+        ):
+
+            st.session_state.extracted_article = ""
+            st.session_state.last_article_url = article_url.strip()
 
         if st.button(
             "Extract article",
@@ -883,8 +1107,15 @@ elif page == "News Analysis":
 
         video_url = st.text_input(
             "Enter a YouTube video URL",
-            placeholder="https://www.youtube.com/watch?v=..."
+            placeholder="https://www.youtube.com/watch?v=...",
+            key="youtube_video_url"
         )
+
+        if video_url.strip() != st.session_state.last_video_url:
+
+            st.session_state.extracted_video_transcript = ""
+            st.session_state.youtube_job_id = ""
+            st.session_state.last_video_url = video_url.strip()
 
         if st.button(
             "Extract transcript",
@@ -900,7 +1131,7 @@ elif page == "News Analysis":
             else:
 
                 with st.spinner(
-                    "Trying to retrieve transcript..."
+                    "Requesting video transcript..."
                 ):
 
                     try:
@@ -915,14 +1146,57 @@ elif page == "News Analysis":
                             "Transcript extracted successfully."
                         )
 
-                    except Exception:
+                    except Exception as error:
 
                         st.warning(
-                            "Automatic transcript extraction is unavailable. "
-                            "You can provide the transcript manually or upload subtitles."
+                            "Automatic transcript extraction did not complete."
                         )
 
-        st.markdown("#### Alternative: provide a transcript")
+                        st.error(str(error))
+
+        # Check an asynchronous transcription job.
+
+        if st.session_state.youtube_job_id:
+
+            st.info(
+                "A transcription job is still being processed."
+            )
+
+            if st.button(
+                "Check transcription",
+                use_container_width=True
+            ):
+
+                with st.spinner(
+                    "Checking transcription status..."
+                ):
+
+                    try:
+
+                        result = check_youtube_transcription(
+                            st.session_state.youtube_job_id
+                        )
+
+                        if result["status"] == "completed":
+
+                            st.success(
+                                "Transcript extracted successfully."
+                            )
+
+                        else:
+
+                            st.info(
+                                "The transcript is still processing. "
+                                "Please check again later."
+                            )
+
+                    except Exception as error:
+
+                        st.error(str(error))
+
+        st.markdown(
+            "#### Alternative: provide a transcript"
+        )
 
         uploaded_subtitles = st.file_uploader(
             "Upload subtitles",
@@ -1068,7 +1342,9 @@ elif page == "News Analysis":
 
         # Individual predictions
 
-        st.markdown("#### Individual AI predictions")
+        st.markdown(
+            "#### Individual AI predictions"
+        )
 
         columns = st.columns(len(predictions))
 
@@ -1124,7 +1400,7 @@ elif page == "News Analysis":
         )
 
     # =====================================================
-    # 18. EXPLORE THE EVIDENCE
+    # 22. EXPLORE THE EVIDENCE
     # =====================================================
 
     st.markdown("---")
@@ -1261,7 +1537,7 @@ elif page == "News Analysis":
 
 
 # =========================================================
-# 19. MODEL PERFORMANCE PAGE
+# 23. MODEL PERFORMANCE PAGE
 # =========================================================
 
 elif page == "Model Performance":
@@ -1280,10 +1556,13 @@ elif page == "Model Performance":
     for model_name in MODEL_PATHS:
 
         if model_name in models:
+
             st.success(
                 f"{model_name} — loaded"
             )
+
         else:
+
             st.error(
                 f"{model_name} — not loaded"
             )
@@ -1304,7 +1583,7 @@ elif page == "Model Performance":
 
 
 # =========================================================
-# 20. ABOUT PAGE
+# 24. ABOUT PAGE
 # =========================================================
 
 elif page == "About":
@@ -1363,7 +1642,7 @@ elif page == "About":
 
 
 # =========================================================
-# 21. MODEL LOADING INFORMATION
+# 25. MODEL LOADING INFORMATION
 # =========================================================
 
 if model_errors:
